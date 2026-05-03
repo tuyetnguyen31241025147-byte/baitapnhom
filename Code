@@ -1,0 +1,698 @@
+# KOP Ride Pro - Google Colab demo (Ultra Realistic Grab Style)
+# Features:
+# - Realistic 2-phase journey: Driver -> Pickup, then Pickup -> Dropoff
+# - Vehicle orientation (bearing) automatically rotates to match the road
+# - Real-time UI status bound to actual map animation progress
+# - Grab-like modern Light UI (Green #00B14F)
+# - Exact driver matching (Bike -> Bike, Car -> Car)
+#
+# Colab usage:
+# 1) !pip -q install flask pyngrok geopy requests
+# 2) Paste this file in a cell and run
+
+import os
+import math
+import random
+import sqlite3
+from datetime import datetime
+
+import requests
+from flask import Flask, request, jsonify
+from geopy.geocoders import Nominatim
+from geopy.distance import geodesic
+
+# =========================
+# APP SETUP
+# =========================
+APP_NAME = "KOP Ride"
+DB_PATH = "kop_ride_pro.db"
+app = Flask(_name_)
+geolocator = Nominatim(user_agent="kop_ride_pro_app", timeout=10)
+
+# =========================
+# DATABASE
+# =========================
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+cur = conn.cursor()
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS trips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT,
+    customer_name TEXT,
+    pickup_text TEXT,
+    dropoff_text TEXT,
+    pickup_lat REAL,
+    pickup_lon REAL,
+    dropoff_lat REAL,
+    dropoff_lon REAL,
+    service_type TEXT,
+    order_type TEXT,
+    distance_km REAL,
+    eta_min REAL,
+    weather_text TEXT,
+    tip_vnd REAL,
+    price_vnd REAL,
+    driver_name TEXT,
+    driver_rating REAL,
+    payment_method TEXT,
+    status TEXT
+)
+""")
+conn.commit()
+
+# =========================
+# SAMPLE DRIVERS
+# =========================
+DRIVERS = [
+    {"name": "Anh Minh • 59-H1", "rating": 4.9, "type": "Bike"},
+    {"name": "Chị Lan • 59-K2", "rating": 4.8, "type": "Bike"},
+    {"name": "Anh Khoa • 59-S3", "rating": 4.6, "type": "Bike"},
+    {"name": "Anh Huy • 51G", "rating": 4.9, "type": "Car"},
+    {"name": "Chị Vy • 51H", "rating": 4.7, "type": "Car"},
+    {"name": "Chị Ngọc • 51K", "rating": 4.8, "type": "Car"},
+    {"name": "Anh Tùng • 51LD", "rating": 5.0, "type": "Premium"},
+]
+
+# =========================
+# HELPERS
+# =========================
+def geocode_place(query):
+    try:
+        loc = geolocator.geocode(query, timeout=10)
+        if not loc:
+            return None
+        return {"lat": loc.latitude, "lon": loc.longitude, "address": loc.address}
+    except Exception:
+        return None
+
+def reverse_place(lat, lon):
+    try:
+        loc = geolocator.reverse((lat, lon), language="vi")
+        return loc.address if loc else None
+    except Exception:
+        return None
+
+def get_weather(lat, lon):
+    try:
+        url = (
+            "https://api.open-meteo.com/v1/forecast"
+            f"?latitude={lat}&longitude={lon}"
+            "&current=temperature_2m,precipitation,weather_code,windspeed_10m"
+        )
+        data = requests.get(url, timeout=10).json()
+        current = data.get("current", {})
+        temp = current.get("temperature_2m", "N/A")
+        precip = float(current.get("precipitation", 0) or 0)
+        wind = float(current.get("windspeed_10m", 0) or 0)
+        code = current.get("weather_code", -1)
+
+        if code == 0: desc = "Trời quang"
+        elif code in [1, 2, 3]: desc = "Có mây"
+        elif code in [45, 48]: desc = "Sương mù"
+        elif code in [51, 53, 55, 61, 63, 65, 80, 81, 82]: desc = "Mưa"
+        elif code in [71, 73, 75, 77]: desc = "Tuyết"
+        elif code in [95, 96, 99]: desc = "Giông bão"
+        else: desc = "Không rõ"
+
+        weather_text = f"{desc} • {temp}°C"
+        return {"text": weather_text, "precip": precip, "wind": wind, "code": code}
+    except Exception:
+        return {"text": "Chưa rõ thời tiết", "precip": 0.0, "wind": 0.0, "code": -1}
+
+def get_fare_parameters(service_type):
+    if service_type == "Bike":
+        return {"base": 12000, "per_km": 5000, "per_min": 500, "speed_kmh": 24, "multiplier": 1.0}
+    if service_type == "Premium":
+        return {"base": 35000, "per_km": 15000, "per_min": 1500, "speed_kmh": 40, "multiplier": 1.3}
+    return {"base": 25000, "per_km": 10000, "per_min": 1000, "speed_kmh": 32, "multiplier": 1.0}
+
+def estimate_route(p1, p2, service_type="Car"):
+    params = get_fare_parameters(service_type)
+    speed_kmh = params["speed_kmh"]
+
+    try:
+        lat1, lon1 = p1
+        lat2, lon2 = p2
+        url = (
+            "https://router.project-osrm.org/route/v1/driving/"
+            f"{lon1},{lat1};{lon2},{lat2}"
+            "?overview=full&geometries=geojson"
+        )
+        data = requests.get(url, timeout=12).json()
+        routes = data.get("routes", [])
+        if not routes: raise Exception("No route")
+
+        route = routes[0]
+        distance_km = route["distance"] / 1000.0
+        raw_eta_min = route["duration"] / 60.0
+
+        eta_min = (distance_km / speed_kmh) * 60.0
+        eta_min = max(eta_min, raw_eta_min * 0.82)
+        eta_min = eta_min * 1.08
+
+        path = [[lat, lon] for lon, lat in route["geometry"]["coordinates"]]
+        return distance_km, eta_min, path, True
+    except Exception:
+        d = geodesic(p1, p2).km
+        distance_km = d * 1.25
+        eta_min = (distance_km / speed_kmh) * 60.0 * 1.08
+        return distance_km, eta_min, [[p1[0], p1[1]], [p2[0], p2[1]]], False
+
+def calculate_price(distance_km, eta_min, service_type, order_type, tip_vnd, weather):
+    params = get_fare_parameters(service_type)
+    price = (params["base"] + distance_km * params["per_km"] + eta_min * params["per_min"]) * params["multiplier"]
+    
+    order_fee = {"Ride": 0, "Food": 15000, "Delivery": 5000}.get(order_type, 0)
+    weather_surcharge = 5000 if weather.get("precip", 0) >= 1 else 0
+    
+    hour = datetime.now().hour
+    peak_factor = 1.15 if (7 <= hour <= 9 or 17 <= hour <= 19) else 1.0
+
+    final_price = (price * peak_factor) + order_fee + weather_surcharge + tip_vnd
+    return int(math.ceil(final_price / 1000.0)) * 1000
+
+def choose_driver(service_type):
+    candidates = [d for d in DRIVERS if d["type"] == service_type]
+    if not candidates: candidates = DRIVERS[:]
+    d = random.choice(candidates)
+    return d["name"], d["rating"]
+
+def save_trip(payload):
+    cur.execute("""
+        INSERT INTO trips (
+            created_at, customer_name, pickup_text, dropoff_text,
+            pickup_lat, pickup_lon, dropoff_lat, dropoff_lon,
+            service_type, order_type, distance_km, eta_min,
+            weather_text, tip_vnd, price_vnd, driver_name, driver_rating,
+            payment_method, status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        datetime.now().strftime("%Y-%m-%d %H:%M"),
+        payload["customer_name"], payload["pickup_text"], payload["dropoff_text"],
+        payload["pickup_lat"], payload["pickup_lon"], payload["dropoff_lat"], payload["dropoff_lon"],
+        payload["service_type"], payload["order_type"], payload["distance_km"], payload["eta_min"],
+        payload["weather_text"], payload["tip_vnd"], payload["price_vnd"],
+        payload["driver_name"], payload["driver_rating"], payload["payment_method"], payload["status"],
+    ))
+    conn.commit()
+
+def get_history():
+    rows = cur.execute("""
+        SELECT created_at, pickup_text, dropoff_text,
+               service_type, distance_km, price_vnd, driver_name, status
+        FROM trips ORDER BY id DESC LIMIT 10
+    """).fetchall()
+    return [
+        {
+            "created_at": r[0], "pickup_text": r[1], "dropoff_text": r[2],
+            "service_type": r[3], "distance_km": r[4], "price_vnd": r[5],
+            "driver_name": r[6], "status": r[7]
+        } for r in rows
+    ]
+
+# =========================
+# HTML UI (Grab Clone Style - Enhanced Animation)
+# =========================
+HTML_PAGE = """
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1"/>
+  <title>KOP Ride - The Everyday App</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    :root {
+      --bg: #F3F4F6; --panel: #FFFFFF; --border: #E5E7EB; --text: #1C1C1C;
+      --muted: #6B7280; --green: #00B14F; --green-light: #E5F7ED;
+      --blue: #2563EB; --shadow: 0 4px 12px rgba(0,0,0,0.08); --radius: 16px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: 'Inter', system-ui, sans-serif; color: var(--text); background: var(--bg); }
+    .container { max-width: 800px; margin: 0 auto; padding: 16px; padding-bottom: 80px; }
+    .header { background: var(--panel); padding: 16px; border-radius: var(--radius); box-shadow: var(--shadow); margin-bottom: 16px; display: flex; align-items: center; gap: 12px; }
+    .logo { width: 44px; height: 44px; background: var(--green); color: white; font-weight: 700; font-size: 20px; display: grid; place-items: center; border-radius: 12px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; }
+    .sub { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 20px; margin-bottom: 16px; }
+    .input-group { margin-bottom: 16px; position: relative; }
+    label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    input, select { width: 100%; border: 1px solid #D1D5DB; border-radius: 8px; padding: 12px 14px; font-size: 15px; color: var(--text); font-family: inherit; transition: 0.2s; }
+    input:focus, select:focus { outline: none; border-color: var(--green); }
+    .location-box { border-left: 2px dashed #D1D5DB; padding-left: 16px; margin-left: 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .service-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
+    .service { padding: 12px; border-radius: 12px; border: 1px solid var(--border); text-align: center; cursor: pointer; background: var(--panel); transition: all 0.2s; }
+    .service.active { border-color: var(--green); background: var(--green-light); }
+    .service .icon { font-size: 28px; margin-bottom: 4px; }
+    .service .name { font-weight: 600; font-size: 14px; }
+    button { width: 100%; border: none; border-radius: 8px; padding: 14px; font-size: 15px; font-weight: 600; cursor: pointer; transition: 0.1s; font-family: inherit; }
+    button:active { transform: scale(0.98); }
+    .btn-green { background: var(--green); color: white; }
+    .btn-outline { background: transparent; border: 1px solid var(--green); color: var(--green); }
+    .btn-gray { background: #F3F4F6; color: var(--text); }
+    .actions { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 20px; }
+    #map { height: 400px; border-radius: 12px; border: 1px solid var(--border); margin-top: 16px; z-index: 1;}
+    .trip-summary { margin-top: 16px; background: #F9FAFB; border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: none; }
+    .trip-summary.show { display: block; }
+    .price-tag { font-size: 24px; font-weight: 700; color: var(--green); margin: 8px 0; }
+    .stat-row { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px dashed #E5E7EB; }
+    .stat-row:last-child { border: none; margin-bottom: 0; padding-bottom: 0; }
+    .history-item { padding: 12px 0; border-bottom: 1px solid var(--border); }
+    .history-item:last-child { border-bottom: none; }
+    .h-top { display: flex; justify-content: space-between; font-size: 14px; font-weight: 600; }
+    .h-route { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    .statusbar { display: flex; overflow-x: auto; gap: 8px; padding: 12px 0; margin-top: 8px; scroll-behavior: smooth; }
+    .statusbar::-webkit-scrollbar { display: none; }
+    .status-step { padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #F3F4F6; color: var(--muted); white-space: nowrap; transition: 0.3s; }
+    .status-step.active { background: var(--green); color: white; box-shadow: 0 2px 8px rgba(0,177,79,0.3); }
+    .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: white; border-top: 1px solid var(--border); display: flex; justify-content: space-around; padding: 12px; box-shadow: 0 -4px 12px rgba(0,0,0,0.05); z-index: 1000; }
+    .bottom-nav button { width: auto; padding: 8px 16px; background: none; color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="logo">K</div>
+      <div>
+        <h1>KOP Ride</h1>
+        <div class="sub">The Everyday Superapp</div>
+      </div>
+    </div>
+
+    <div class="card" id="booking-section">
+      <div class="location-box">
+        <div class="input-group">
+          <label>Điểm đón</label>
+          <div style="display:flex; gap:8px;">
+            <input id="pickup_text" placeholder="Đang ở đâu?"/>
+            <button class="btn-gray" style="width: auto; padding: 0 16px;" onclick="useCurrentLocation()">📍</button>
+          </div>
+        </div>
+        <div class="input-group" style="margin-bottom:0;">
+          <label>Điểm đến</label>
+          <input id="dropoff_text" placeholder="Muốn đi đâu?"/>
+        </div>
+      </div>
+
+      <div style="margin-top:20px;">
+        <label>Chọn dịch vụ</label>
+        <div class="service-row">
+          <div class="service active" id="svc_Bike" onclick="chooseService('Bike')">
+            <div class="icon">🛵</div>
+            <div class="name">GrabBike</div>
+          </div>
+          <div class="service" id="svc_Car" onclick="chooseService('Car')">
+            <div class="icon">🚘</div>
+            <div class="name">GrabCar</div>
+          </div>
+          <div class="service" id="svc_Premium" onclick="chooseService('Premium')">
+            <div class="icon">🚙</div>
+            <div class="name">Car Plus</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid2" style="margin-top:20px;">
+        <div class="input-group">
+          <label>Thanh toán</label>
+          <select id="payment_method">
+            <option value="Cash" selected>Tiền mặt</option>
+            <option value="Moca">Ví Moca</option>
+            <option value="Card">Thẻ tín dụng</option>
+          </select>
+        </div>
+        <div class="input-group">
+          <label>Tên hành khách</label>
+          <input id="customer_name" value="Khách KOP" placeholder="Tên"/>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button class="btn-green" onclick="bookTrip()">Đặt xe ngay</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 style="font-size: 16px; margin: 0 0 12px 0;">Hành trình của bạn</h2>
+      <div id="map"></div>
+      
+      <div id="trip_summary" class="trip-summary">
+        <div class="price-tag" id="t_price">0đ</div>
+        <div class="stat-row"><span>Tài xế:</span> <strong id="t_driver">--</strong></div>
+        <div class="stat-row"><span>Quãng đường:</span> <span id="t_dist">--</span></div>
+        <div class="statusbar" id="statusbar"></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 24px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 12px;">
+        <h2 style="font-size: 16px; margin: 0;">Chuyến đi gần đây</h2>
+        <button class="btn-outline" style="width:auto; padding:6px 12px; font-size: 12px;" onclick="loadHistory()">Tải lại</button>
+      </div>
+      <div id="history_list"></div>
+    </div>
+  </div>
+
+  <div class="bottom-nav">
+    <button style="color:var(--green); font-weight:700;" onclick="window.scrollTo(0,0)">🚗 Đặt xe</button>
+    <button onclick="document.getElementById('history_list').scrollIntoView({behavior: 'smooth'})">📋 Hoạt động</button>
+    <button>👤 Tài khoản</button>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    let selectedService = 'Bike';
+    let map = L.map('map').setView([10.8231, 106.6297], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+
+    let tripLine = null, driverLine = null;
+    let riderMarker = null;
+    let activeAnimation = null;
+
+    // SVG vẽ xe máy nhìn từ trên xuống (Front up)
+    const svgBike = `<svg width="32" height="32" viewBox="0 0 32 32">
+       <rect x="14" y="2" width="4" height="8" rx="2" fill="#1e293b"/>
+       <rect x="14" y="22" width="4" height="8" rx="2" fill="#1e293b"/>
+       <circle cx="16" cy="16" r="6" fill="#00B14F" stroke="#ffffff" stroke-width="2"/>
+    </svg>`;
+    
+    // SVG vẽ ô tô nhìn từ trên xuống (Front up)
+    const svgCar = `<svg width="32" height="32" viewBox="0 0 32 32">
+       <rect x="6" y="2" width="20" height="28" rx="4" fill="#00B14F" stroke="#ffffff" stroke-width="1"/>
+       <rect x="8" y="8" width="16" height="5" rx="1" fill="#022c15" opacity="0.8"/>
+       <rect x="8" y="22" width="16" height="3" rx="1" fill="#022c15" opacity="0.8"/>
+    </svg>`;
+
+    function getVehicleIcon(type, bearing = 0) {
+      const svg = type === 'Bike' ? svgBike : svgCar;
+      return L.divIcon({
+        className: 'custom-vehicle-icon',
+        // Xoay CSS theo góc tính toán
+        html: <div style="transform: rotate(${bearing}deg); transition: transform 0.1s linear; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.3)); display:flex; justify-content:center; align-items:center;">${svg}</div>,
+        iconSize: [32, 32],
+        iconAnchor: [16, 16]
+      });
+    }
+
+    // Hàm tính góc tạo bởi 2 điểm tọa độ để xoay đầu xe
+    function getBearing(start, end) {
+        const rad = Math.PI / 180;
+        const lat1 = start[0] * rad;
+        const lon1 = start[1] * rad;
+        const lat2 = end[0] * rad;
+        const lon2 = end[1] * rad;
+        const y = Math.sin(lon2 - lon1) * Math.cos(lat2);
+        const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(lon2 - lon1);
+        let brng = Math.atan2(y, x) * 180 / Math.PI;
+        return (brng + 360) % 360;
+    }
+
+    const STATUS_FLOW = ['Đang tìm tài xế', 'Tài xế đang đến', 'Đã đón khách', 'Đang di chuyển', 'Đã đến nơi'];
+
+    function chooseService(svc) {
+      selectedService = svc;
+      ['Bike','Car','Premium'].forEach(v => {
+        const el = document.getElementById('svc_' + v);
+        if(v === svc) el.classList.add('active');
+        else el.classList.remove('active');
+      });
+    }
+
+    function setStatusFlow(activeIndex) {
+      const box = document.getElementById('statusbar');
+      box.innerHTML = STATUS_FLOW.map((s, i) => {
+        const cls = i === activeIndex ? 'status-step active' : 'status-step';
+        return <span id="step_${i}" class="${cls}">${s}</span>;
+      }).join('');
+      
+      const activeEl = document.getElementById(step_${activeIndex});
+      if(activeEl) activeEl.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    }
+
+    function clearMap() {
+      map.eachLayer(layer => {
+        if (layer instanceof L.Marker || layer instanceof L.Polyline) { map.removeLayer(layer); }
+      });
+      if(activeAnimation) clearInterval(activeAnimation);
+    }
+
+    function drawMapElements(pickup, dropoff, driverPath, tripPath) {
+      clearMap();
+      
+      const pinIcon = L.divIcon({
+          className: 'pin', html: <div style="width:16px;height:16px;background:#2563EB;border-radius:50%;border:3px solid white;box-shadow:0 2px 4px rgba(0,0,0,0.3);"></div>, iconSize: [16,16], iconAnchor: [8,8]
+      });
+      const pinDest = L.divIcon({
+          className: 'pin', html: <div style="width:16px;height:16px;background:#EF4444;border-radius:50%;border:3px solid white;box-shadow:0 2px 4px rgba(0,0,0,0.3);"></div>, iconSize: [16,16], iconAnchor: [8,8]
+      });
+
+      L.marker([pickup.lat, pickup.lon], {icon: pinIcon}).addTo(map);
+      L.marker([dropoff.lat, dropoff.lon], {icon: pinDest}).addTo(map);
+
+      // Vẽ nét đứt xám cho lộ trình tài xế đang tới
+      if(driverPath && driverPath.length > 0) {
+          driverLine = L.polyline(driverPath, {weight: 4, color: '#6B7280', dashArray: '5, 10'}).addTo(map);
+      }
+      
+      // Vẽ nét liền xanh cho chuyến đi chính
+      if(tripPath && tripPath.length > 0) {
+          tripLine = L.polyline(tripPath, {weight: 5, color: '#00B14F'}).addTo(map);
+      }
+      
+      // Fit màn hình nhìn thấy toàn bộ
+      const allPoints = (driverPath || []).concat(tripPath || []);
+      if(allPoints.length > 0) {
+          map.fitBounds(L.polyline(allPoints).getBounds(), {padding: [30, 30]});
+      }
+    }
+
+    function animateVehicle(path, onComplete) {
+      if (!path || path.length < 2) { if(onComplete) onComplete(); return; }
+      
+      let i = 0;
+      if(activeAnimation) clearInterval(activeAnimation);
+      
+      // Khởi tạo Marker ở vị trí đầu
+      const initialBearing = getBearing(path[0], path[1]);
+      if(!riderMarker) {
+          riderMarker = L.marker(path[0], {icon: getVehicleIcon(selectedService, initialBearing), zIndexOffset: 1000}).addTo(map);
+      } else {
+          riderMarker.setLatLng(path[0]);
+          riderMarker.setIcon(getVehicleIcon(selectedService, initialBearing));
+      }
+
+      activeAnimation = setInterval(() => {
+        i += 1; // Nhảy 1 điểm mỗi frame
+        if(i >= path.length - 1) {
+          clearInterval(activeAnimation);
+          if(onComplete) onComplete();
+          return;
+        }
+        const current = path[i];
+        const next = path[i+1];
+        const bearing = getBearing(current, next);
+        
+        riderMarker.setLatLng(current);
+        riderMarker.setIcon(getVehicleIcon(selectedService, bearing));
+      }, 70); // Tốc độ frame
+    }
+
+    async function useCurrentLocation() {
+      if(!navigator.geolocation) return alert('Trình duyệt không hỗ trợ GPS');
+      navigator.geolocation.getCurrentPosition(async (pos) => {
+        const lat = pos.coords.latitude, lon = pos.coords.longitude;
+        map.setView([lat, lon], 15);
+        document.getElementById('pickup_text').value = ${lat.toFixed(4)}, ${lon.toFixed(4)};
+        try{
+          const r = await fetch(/api/reverse?lat=${lat}&lon=${lon});
+          const data = await r.json();
+          if(data.ok) document.getElementById('pickup_text').value = data.address;
+        }catch(e){}
+      });
+    }
+
+    async function bookTrip() {
+      const payload = {
+        customer_name: document.getElementById('customer_name').value,
+        pickup_text: document.getElementById('pickup_text').value,
+        dropoff_text: document.getElementById('dropoff_text').value,
+        service_type: selectedService,
+        order_type: 'Ride',
+        payment_method: document.getElementById('payment_method').value,
+        tip_vnd: 0
+      };
+
+      if(!payload.pickup_text || !payload.dropoff_text) return alert("Vui lòng nhập điểm đón và điểm đến!");
+
+      const btn = document.querySelector('.btn-green');
+      btn.innerText = "Đang tìm xe..."; btn.style.opacity = 0.7;
+
+      try{
+        const res = await fetch('/api/book', { method:'POST', body: JSON.stringify(payload) });
+        const data = await res.json();
+        
+        btn.innerText = "Đặt xe ngay"; btn.style.opacity = 1;
+        if(!data.ok) return alert('Lỗi: ' + data.error);
+
+        document.getElementById('trip_summary').classList.add('show');
+        document.getElementById('t_price').innerText = data.price_vnd.toLocaleString('vi-VN') + 'đ';
+        document.getElementById('t_driver').innerText = ${data.driver_name} (${data.driver_rating}★);
+        document.getElementById('t_dist').innerText = data.distance_km.toFixed(1) + ' km';
+
+        // 1. Vẽ Map
+        drawMapElements(data.pickup, data.dropoff, data.driver_path, data.trip_path);
+        document.getElementById('trip_summary').scrollIntoView({behavior: 'smooth', block: 'center'});
+
+        riderMarker = null; // Reset xe
+
+        // 2. Chạy kịch bản di chuyển thật
+        setStatusFlow(0); // Đang tìm tài xế
+        
+        setTimeout(() => {
+            setStatusFlow(1); // Tài xế đang đến
+            animateVehicle(data.driver_path, () => {
+                
+                // Khi xe tới điểm đón
+                if(driverLine) map.removeLayer(driverLine); // Xóa đường xám
+                setStatusFlow(2); // Đã đón khách
+                
+                setTimeout(() => {
+                    setStatusFlow(3); // Đang di chuyển
+                    animateVehicle(data.trip_path, () => {
+                        // Khi xe tới đích
+                        setStatusFlow(4); // Đã đến nơi
+                        setTimeout(loadHistory, 1000);
+                    });
+                }, 2000); // Đợi khách lên xe mất 2 giây
+                
+            });
+        }, 1500); // Delay tìm tài xế ảo 1.5 giây
+
+      }catch(err){
+        btn.innerText = "Đặt xe ngay"; btn.style.opacity = 1;
+        alert('Lỗi mạng!');
+      }
+    }
+
+    async function loadHistory() {
+      try{
+        const res = await fetch('/api/history');
+        const data = await res.json();
+        const box = document.getElementById('history_list');
+        if(!data.ok || !data.items.length) {
+          box.innerHTML = '<div style="color:var(--muted); font-size:14px;">Chưa có chuyến đi nào.</div>';
+          return;
+        }
+        box.innerHTML = data.items.map(i => `
+          <div class="history-item">
+            <div class="h-top">
+              <span>${i.service_type === 'Bike' ? '🛵 GrabBike' : '🚘 GrabCar'} • ${i.price_vnd.toLocaleString()}đ</span>
+              <span style="color:var(--muted); font-weight:400">${i.created_at}</span>
+            </div>
+            <div class="h-route"><b>Đón:</b> ${i.pickup_text}</div>
+            <div class="h-route"><b>Đến:</b> ${i.dropoff_text}</div>
+          </div>
+        `).join('');
+      }catch(e){}
+    }
+    
+    // Set demo data
+    document.getElementById('pickup_text').value = 'Đại học Bách Khoa TP.HCM';
+    document.getElementById('dropoff_text').value = 'UEH Nguyễn Đình Chiểu';
+    loadHistory();
+  </script>
+</body>
+</html>
+"""
+
+# =========================
+# ROUTES
+# =========================
+@app.route("/")
+def home():
+    return HTML_PAGE
+
+@app.route("/api/reverse")
+def api_reverse():
+    try:
+        lat, lon = float(request.args.get("lat")), float(request.args.get("lon"))
+        return jsonify({"ok": True, "address": reverse_place(lat, lon) or f"{lat}, {lon}"})
+    except:
+        return jsonify({"ok": False})
+
+@app.route("/api/history")
+def api_history():
+    return jsonify({"ok": True, "items": get_history()})
+
+@app.route("/api/book", methods=["POST"])
+def api_book():
+    try:
+        data = request.get_json(force=True)
+        customer_name = data.get("customer_name", "Khách")
+        pickup_text = data.get("pickup_text", "").strip()
+        dropoff_text = data.get("dropoff_text", "").strip()
+        service_type = data.get("service_type", "Car")
+        
+        pickup_geo = geocode_place(pickup_text)
+        dropoff_geo = geocode_place(dropoff_text)
+
+        if not pickup_geo or not dropoff_geo:
+            return jsonify({"ok": False, "error": "Không tìm được tọa độ của địa điểm!"})
+
+        p1, p2 = (pickup_geo["lat"], pickup_geo["lon"]), (dropoff_geo["lat"], dropoff_geo["lon"])
+        
+        # GIẢ LẬP VỊ TRÍ TÀI XẾ (Cách điểm đón một đoạn ngẫu nhiên khoảng 1-2km)
+        offset_lat = (random.random() - 0.5) * 0.015
+        offset_lon = (random.random() - 0.5) * 0.015
+        driver_start = (p1[0] + offset_lat, p1[1] + offset_lon)
+        
+        # Gọi OSRM lấy lộ trình từ Tài xế -> Điểm đón (Phase 1)
+        _, _, driver_path, _ = estimate_route(driver_start, p1, service_type)
+        
+        # Gọi OSRM lấy lộ trình từ Điểm đón -> Điểm đến (Phase 2)
+        distance_km, eta_min, trip_path, _ = estimate_route(p1, p2, service_type)
+        
+        weather = get_weather(p1[0], p1[1])
+        price_vnd = calculate_price(distance_km, eta_min, service_type, "Ride", 0, weather)
+        
+        driver_name, driver_rating = choose_driver(service_type)
+
+        save_trip({
+            "customer_name": customer_name, "pickup_text": pickup_text, "dropoff_text": dropoff_text,
+            "pickup_lat": p1[0], "pickup_lon": p1[1], "dropoff_lat": p2[0], "dropoff_lon": p2[1],
+            "service_type": service_type, "order_type": "Ride", "distance_km": distance_km,
+            "eta_min": eta_min, "weather_text": weather["text"], "tip_vnd": 0, "price_vnd": price_vnd,
+            "driver_name": driver_name, "driver_rating": driver_rating, "payment_method": "Cash",
+            "status": "Hoàn thành"
+        })
+
+        return jsonify({
+            "ok": True, "pickup": {"lat": p1[0], "lon": p1[1]}, "dropoff": {"lat": p2[0], "lon": p2[1]},
+            "distance_km": distance_km, "eta_min": eta_min, "price_vnd": price_vnd,
+            "driver_path": driver_path, # Gửi lộ trình xe đón khách về
+            "trip_path": trip_path,     # Gửi lộ trình chính
+            "driver_name": driver_name, "driver_rating": driver_rating
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+# =========================
+# RUN ON COLAB
+# =========================
+def run_public():
+    from pyngrok import ngrok
+    token = os.environ.get("3DCUodH2L4koPO28d4NFhQrMyYV_LZMenQba8D93yLPa22M1")
+    if token: ngrok.set_auth_token(token)
+    
+    public_url = ngrok.connect(5000).public_url
+    print("Mở link này trên điện thoại hoặc trình duyệt để test giao diện mới:")
+    print("👉", public_url)
+    app.run(host="0.0.0.0", port=5000)
+
+run_public()
